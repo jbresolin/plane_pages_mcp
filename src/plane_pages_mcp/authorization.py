@@ -207,6 +207,21 @@ def _target_workspace(
     return workspace, ""
 
 
+def _looks_like_a_work_item_reference(value: Any) -> bool:
+    """True for text made only of letters, digits, "-" and "_".
+
+    That covers both accepted forms: "TEST-42" and a UUID. Everything else
+    is refused rather than passed on, so that an id can never reach a tool
+    wrapped in something this check does not understand (a nested list, an
+    object, or text such as '["<uuid>"]').
+    """
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and all(ch.isalnum() or ch in "-_" for ch in value)
+    )
+
+
 def _check_work_item_ids(
     policy: ToolPolicy, arguments: dict, workspace: str, lookup: WorkspaceLookup
 ) -> tuple[str, str] | None:
@@ -218,8 +233,15 @@ def _check_work_item_ids(
     """
     for argument in policy.work_item_arguments:
         value = arguments.get(argument)
+        if value is None:
+            continue  # an optional argument that was left out
         references = value if isinstance(value, list) else [value]
         for reference in references:
+            if not _looks_like_a_work_item_reference(reference):
+                return (
+                    f"`{argument}` holds something that is neither a reference nor a UUID",
+                    f"`{argument}` must be a work item reference such as \"TEST-42\", or a UUID",
+                )
             if not _is_uuid(reference):
                 continue
             try:

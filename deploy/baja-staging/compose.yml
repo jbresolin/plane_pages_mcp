@@ -1,0 +1,31 @@
+# plane_pages_mcp beside the Baja Plane instance (staging VPS).
+#
+# A separate compose project, so Plane's own compose file stays untouched.
+# It joins two networks that already exist:
+#   * Plane's network, to reach plane-db, live and plane-redis by name;
+#   * the base stack's shared network (jbresolin/baja-vps), where Bajabot and
+#     Caddy reach this service as http://pages-mcp-baja:8300.
+# No port is published on the host: nothing outside Docker can reach it
+# except through Caddy.
+#
+# Settings come from pages-mcp.env (copy pages-mcp.env.example). Network
+# names and the image tag come from .env in this folder (RUNBOOK.md, step 5).
+# Follow RUNBOOK.md; do not start this before its steps 1 to 5 are done.
+
+services:
+  pages-mcp-baja:
+    image: jbresolin/plane_pages_mcp:${PAGES_MCP_RELEASE:?set PAGES_MCP_RELEASE in .env}
+    container_name: pages-mcp-baja
+    restart: unless-stopped
+    env_file: pages-mcp.env
+    networks:
+      - plane
+      - shared
+
+networks:
+  plane:
+    external: true
+    name: ${PLANE_NETWORK:?set PLANE_NETWORK in .env}
+  shared:
+    external: true
+    name: ${SHARED_NETWORK:?set SHARED_NETWORK in .env}

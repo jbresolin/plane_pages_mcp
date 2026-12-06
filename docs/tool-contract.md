@@ -109,6 +109,8 @@ is configured with a name, a set of workspaces and a set of tools.
     resolved inside the call's workspace and project by the tool itself.
     On a server without the database subsystem this lookup is impossible, so
     work-item UUIDs (and both page tools) are refused there: use references;
+  - a work-item argument must be plain text made of letters, digits, `-` and
+    `_` (a reference or a UUID). Anything else is refused;
   - `comment_id` must be a UUID.
 - Anything that cannot be decided is refused: an unknown kind of caller, a
   token name that is no longer configured, a failed lookup.

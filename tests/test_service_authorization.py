@@ -292,6 +292,40 @@ def test_work_item_id_is_refused_when_its_workspace_cannot_be_looked_up():
     assert "TEST-42" in decision.client_message
 
 
+@pytest.mark.parametrize("disguised", [
+    '["44444444-4444-4444-8444-444444444444"]',   # a list written out as text
+    "{44444444-4444-4444-8444-444444444444}",     # the id in curly brackets
+    " 44444444-4444-4444-8444-444444444444",      # a leading space
+    ["RACE-7", ["44444444-4444-4444-8444-444444444444"]],  # a list inside a list
+    {"id": "44444444-4444-4444-8444-444444444444"},
+    "",
+])
+def test_work_item_argument_that_is_neither_a_plain_reference_nor_a_plain_id_is_refused(disguised):
+    # Background: the check above recognises an id only when the argument is
+    # exactly an id. So the worry is an id from another workspace that is
+    # dressed up (inside text, brackets, a nested list) so that the check
+    # does not recognise it but some later step still might.
+    # Checks: anything that is not plain letters, digits, "-" and "_" (which
+    # covers "RACE-7" and ids) is refused outright.
+    # Why: refusing what we do not understand is safer than hoping every
+    # later step also fails to understand it.
+    decision = decide(token({"assign_to_cycle"}), "assign_to_cycle",
+                      {"workspace": "baja", "project": "RACE", "cycle": "Sprint 1",
+                       "items": disguised})
+
+    assert decision.allowed is False
+
+
+def test_optional_work_item_argument_that_is_left_out_is_fine():
+    # Checks: create_work_item has an optional `parent`. Not giving one (or
+    # giving an explicit "none") is allowed.
+    the_token = token({"create_work_item"})
+    arguments = {"workspace": "baja", "project": "RACE", "title": "New"}
+
+    assert decide(the_token, "create_work_item", arguments).allowed is True
+    assert decide(the_token, "create_work_item", {**arguments, "parent": None}).allowed is True
+
+
 # --- ids that are placed in a web address ----------------------------------------------
 
 

@@ -281,3 +281,149 @@ the metadata-based `__version__` make the tag, the label and the code agree
 by construction.
 
 **Not done.** Actions are pinned to their current major versions (`checkout@v7`, `build-push-action@v7`, …), not commit SHAs.
+
+## 2026-12-06: Service tokens for machine clients, beside GitHub OAuth
+
+**Decision.** The http transport accepts two kinds of caller.
+
+- **People** sign in through GitHub OAuth, exactly as before: login on the
+  allowlist, then every tool in every workspace.
+- **Programs** send a static bearer token. Each token is one environment
+  variable, `SERVICE_TOKEN_<NAME>=sha256:<hash>:workspaces=<a,b>:tools=<x,y>`.
+  It carries a name, the workspaces it may touch and the tools it may use
+  (`read-only` stands for every read-only tool).
+
+The server starts with GitHub only, tokens only, or both. Composition uses
+FastMCP's `MultiAuth` (present in the pinned 3.4.x line since 3.4.4, so the
+pin did not move).
+
+**How a token is stored and compared.**
+- Only the SHA-256 of the token is configured. `plane-pages-mcp token new
+  NAME` prints the token once and the line holding its hash.
+- A plain SHA-256 is enough because the token is 256 random bits, not a
+  password; there is nothing to brute-force, so a slow hash would add cost
+  per request and no protection.
+- A presented token is hashed and compared against every configured hash
+  with `hmac.compare_digest`, without stopping at the first match.
+- The access token FastMCP keeps for the request holds the token's *name*,
+  not the token.
+
+**How a call is authorised** (`authorization.py`, one middleware in front of
+every tool list and call; `tool_policy.py`, one table saying where each
+tool's workspace comes from).
+- The tool list is filtered to the token's tools; calling another is refused.
+- Tools with a `workspace` argument: the argument, or the server default when
+  it is omitted, must be one of the token's workspaces.
+- `read_page` / `update_page`: the page's owning workspace is looked up in
+  the database first.
+- Work items passed as a UUID (`item`, `related_item`, `parent`, `items`):
+  the owning workspace is looked up and must equal the call's workspace.
+  References such as `TEST-42` need no lookup, because the tools resolve
+  them inside the call's workspace and project.
+- A work-item argument that is neither a plain reference nor a plain UUID
+  (letters, digits, `-`, `_`) is refused, so an id cannot slip past the
+  lookup wrapped in other text or a nested list.
+- `comment_id` must be a UUID. It is placed in a REST URL unchanged, and
+  text like `../..` there could address another workspace.
+- Fail closed: unknown caller kind, token name no longer configured, tool
+  without a policy entry, lookup error, no database for a lookup: refused.
+- A page or work item in another workspace gets the same refusal text as one
+  that does not exist, so a token cannot probe for ids.
+- One INFO log line per service call: token name, tool, workspace, decision,
+  reason.
+
+**Choices made along the way.**
+- *Which mode is on.* Service tokens: when at least one `SERVICE_TOKEN_*` is
+  set. GitHub: when any of `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
+  `ALLOWED_GITHUB_LOGINS`, `JWT_SIGNING_KEY`, `STORAGE_ENCRYPTION_KEY` is
+  set, or when there is no service token (the old behaviour). A mode that is
+  on must be complete, so a half-configured GitHub setup still refuses to
+  start instead of silently becoming tokens-only. `REDIS_URL` and
+  `PUBLIC_BASE_URL` do not count as intent: Redis also serves the open-page
+  check.
+- *No "all workspaces" value.* A token lists its workspaces by name. A
+  wildcard would silently cover workspaces created later.
+- *Unknown tool names in `tools=` stop the server.* A typo would otherwise
+  grant less than intended without anyone noticing.
+- *`:` and `,` as separators.* Neither needs quoting in a shell, an env file
+  or compose.
+- *GitHub callers are not limited by workspace or tool.* Unchanged, as the
+  brief required.
+- *Projects, cycles, modules, states, labels are not looked up in the
+  database.* The tools resolve them from Plane's listing for the call's
+  workspace and project, so a foreign id never matches.
+
+**Limits to know.**
+- Without the database subsystem, service tokens cannot use the two
+  page-id tools or pass work-item UUIDs (there is nothing to look the owner
+  up in). The refusal says to use a reference such as `TEST-42`.
+- Comment ids are not looked up: the role has no grant on Plane's comments
+  table. The comment is addressed under a work item that *was* checked, and
+  Plane scopes the URL by workspace, project and work item. Not verified
+  against a running Plane.
+- A service token is as powerful, inside its workspaces and tools, as the
+  server's own Plane user. Plane's per-project permissions for that user
+  still apply; there is no per-project limit on a token.
+
+## 2026-12-06: The tool contract is a versioned document, guarded by a lock
+
+**Decision.** `docs/tool-contract.md` lists every tool with its signature,
+result shape and error cases, and has its own version (1.0.0), separate from
+the server's release version. `docs/tool-contract.lock.json` stores each
+tool's signature next to that version. Tests fail when the code's signatures
+differ from the lock, when the document's printed signatures differ from the
+code, or when a tool has no section. The lock is only rewritten by
+`scripts/tool_contract_lock.py --write`, which refuses while the version is
+unchanged.
+
+**Reason.** Bajabot pins the contract. A signature change that kept the
+version would break it without warning.
+
+**What it does not catch.** A changed *result shape* leaves signatures
+untouched, because every tool is declared to return `dict`. Tools advertise
+the output schema `{"type": "object", "additionalProperties": true}`:
+results do reach clients as structured content, but the keys are fixed by
+the document, not by a schema. Declaring typed results per tool would close
+this gap; it changes every tool and was out of scope.
+
+## 2026-12-06: Inviting a new person to a workspace goes through the REST API
+
+**Decision.** New tool `invite_workspace_member(workspace, email, role)`,
+calling `POST /api/v1/workspaces/<slug>/invitations/` with
+`{"email", "role"}`. It lowercases the address, refuses an address that is
+already a workspace member, and returns `notes` saying that no email was
+sent and what the person must do. Nothing is written to Plane's database.
+
+**What was found, and how.** By reading Plane's source at tags v1.1.0,
+v1.2.0, v1.2.3 and v1.3.1 on GitHub. **Not run against a Plane instance**
+(the build environment had none).
+
+- The endpoint exists in the public API (`plane/api/urls/invite.py`,
+  `WorkspaceInvitationsViewset`) at v1.2.0, v1.2.3 and v1.3.1. It does not
+  exist at v1.1.0. It offers list, get, create, partial update and delete.
+- Permission is `WorkspaceOwnerPermission`: the API key's user must have
+  workspace role Admin (20). Otherwise 403.
+- Accepted roles: 20, 15, 5. Body fields: `email`, `role`.
+- A second invitation for the same address is a validation error
+  ("Email already invited").
+- **No email is sent.** `create` only saves the row. The web app's own
+  endpoint (`plane/app/views/workspace/invite.py`) is the one that builds a
+  signed token and queues the invitation email; the public endpoint does
+  neither, so the stored `token` is empty and the emailed-link flow cannot
+  be used for these invitations.
+- How the person joins: Plane's web app lists, for a signed-in user, the
+  invitations whose `email` equals the account's email
+  (`UserWorkspaceInvitationsViewSet`) and lets them accept. An address with
+  an invitation may also sign up when instance sign-up is disabled
+  (`authentication/adapter/base.py`).
+- The public endpoint stores the address as sent and does not check for an
+  existing member; the web app's endpoint lowercases and checks. Hence the
+  tool does both itself.
+
+**What is not possible through the API.** Sending the invitation email, or
+adding a brand-new person to a *project* in one step: `add_project_member`
+works only once they have accepted and are a workspace member.
+
+**To confirm on a real instance** before relying on it: that the invitation
+appears to the invited user after sign-in and can be accepted; the exact
+HTTP status and body for a repeated invitation.
