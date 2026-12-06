@@ -404,6 +404,40 @@ class Database:
             raise NotFoundError(f"work item {item_ref!r} not found in the target project")
         return {"id": str(row["id"]), "sequence_id": row["sequence_id"]}
 
+    def workspace_slug_of_page(self, page_id: str) -> str | None:
+        """Slug of the workspace that owns a page, or None if there is no such page.
+
+        Used to check a service token's workspace limit before read_page /
+        update_page run (authorization.py).
+        """
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT w.slug FROM pages p
+                JOIN workspaces w ON w.id = p.workspace_id
+                WHERE p.id = %s AND p.deleted_at IS NULL AND w.deleted_at IS NULL
+                """,
+                (page_id,),
+            ).fetchone()
+        return row["slug"] if row else None
+
+    def workspace_slug_of_issue(self, issue_id: str) -> str | None:
+        """Slug of the workspace that owns a work item, or None if there is none.
+
+        Used to check a service token's workspace limit when a tool is given a
+        work-item UUID (authorization.py). Needs SELECT on ``issues``.
+        """
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT w.slug FROM issues i
+                JOIN workspaces w ON w.id = i.workspace_id
+                WHERE i.id = %s AND i.deleted_at IS NULL AND w.deleted_at IS NULL
+                """,
+                (issue_id,),
+            ).fetchone()
+        return row["slug"] if row else None
+
     def issue_ref(self, issue_id: str) -> str | None:
         """issue uuid -> 'TEST-42' (identifier + sequence), or None if missing."""
         with self._conn() as conn:

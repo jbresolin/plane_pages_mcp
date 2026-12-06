@@ -181,6 +181,12 @@ class PlaneREST:
             json={"member": member_id, "role": role},
         )
 
+    def create_workspace_invitation(self, slug: str, email: str, role: int) -> dict:
+        """Invite an email address to a workspace (the key's user must be workspace Admin)."""
+        return self._request(
+            "POST", f"workspaces/{slug}/invitations/", json={"email": email, "role": role},
+        )
+
     def resolve_project(self, slug: str, project_ref: str) -> dict:
         for p in self.list_projects(slug):
             if _is_uuid(project_ref) and str(p.get("id")) == project_ref:

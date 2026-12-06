@@ -373,9 +373,44 @@ def _verify_rest(cfg: Config, report: _Report) -> None:
 
 
 def _verify_auth(cfg: Config, report: _Report) -> None:
-    print("\n== Auth subsystem (GitHub OAuth, http transport) ==")
+    print("\n== Auth subsystem (http transport) ==")
+    if cfg.auth_enabled:
+        report.info("active auth modes", " + ".join(cfg.auth_modes) or "NONE")
+    else:
+        report.info("active auth modes", "none: this process uses the stdio transport, "
+                    "which is auth-free (the checks below still run on what is configured)")
+    _verify_service_tokens(cfg, report)
+    _verify_github_oauth(cfg, report)
+
+
+def _verify_service_tokens(cfg: Config, report: _Report) -> None:
+    print("\nService tokens (programs):")
+    if not cfg.service_tokens:
+        report.info("service tokens", "none configured (no SERVICE_TOKEN_<NAME>) — off")
+        return
+    for token in cfg.service_tokens:
+        # Names, workspaces and counts only: the hash stays out of the output.
+        report.info(
+            f"token {token.name!r}",
+            f"workspaces {sorted(token.workspaces)}, {len(token.tools)} tools",
+        )
+    # Globally-unique ids (pages, work-item UUIDs) are checked against the
+    # database. Without it those calls are refused for service tokens.
+    if not cfg.pages_enabled:
+        report.info(
+            "id checks",
+            "no DATABASE_URL: service tokens cannot use read_page/update_page, and must "
+            "refer to work items as TEST-42, not by UUID",
+        )
+
+
+def _verify_github_oauth(cfg: Config, report: _Report) -> None:
+    print("\nGitHub OAuth (people):")
+    if not cfg.github_oauth_requested:
+        report.info("github oauth", "not configured — off (service tokens only)")
+        return
     if not cfg.public_base_url:
-        report.info("auth", "no PUBLIC_BASE_URL — OAuth not configured (stdio-only) — skipped")
+        report.info("github oauth", "no PUBLIC_BASE_URL — OAuth not configured — skipped")
         return
 
     # Allowlist must be non-empty — an empty allowlist with OAuth would let any
@@ -441,7 +476,7 @@ def verify(cfg: Config) -> int:
     print(
         f"  capabilities: pages={'on' if cfg.pages_enabled else 'off'}, "
         f"work_items={'on' if cfg.rest_enabled else 'off'}, "
-        f"auth={'on' if cfg.public_base_url else 'off'}"
+        f"auth={' + '.join(cfg.auth_modes) or 'off'}"
     )
     _verify_pages(cfg, report)
     _verify_rest(cfg, report)
