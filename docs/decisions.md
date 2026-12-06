@@ -427,3 +427,56 @@ works only once they have accepted and are a workspace member.
 **To confirm on a real instance** before relying on it: that the invitation
 appears to the invited user after sign-in and can be accepted; the exact
 HTTP status and body for a repeated invitation.
+
+## 2026-12-06: Work-item dates over REST; modules of a work item from the database
+
+**Decision (dates).** `start_date` and `target_date` are returned by
+`get_work_item` / `list_work_items` and accepted by `create_work_item` /
+`update_work_item`, all through the REST API. On update, a date sets the
+field, `null` clears it and an omitted argument keeps it. To tell "omitted"
+from `null`, the two update arguments default to the word `unchanged`
+instead of `None`. Dates must be written `YYYY-MM-DD` and are checked before
+any request is sent.
+
+**Decision (overdue).** `list_work_items` gained `due_before` (target date
+strictly earlier than the given day) and `open_only` (state group not
+`completed` or `cancelled`). Overdue is both together, with the client
+supplying today's date, so the server needs no time zone. The filtering is
+done here: Plane's list endpoint takes `order_by`, `fields`, `expand`,
+`per_page` and `cursor`, and no date or state filter. With either new
+argument the listing is read through all its pages (at most 5 requests) and
+the result's `truncated` says whether that was everything. Without them the
+listing is read as before (first page), so existing calls are unchanged.
+
+**Decision (modules).** A work item's modules are read from Plane's database
+(`module_issues` joined to `modules`, one query for a whole listing), behind
+`GRANT SELECT ON modules, module_issues`. When there is no database, no
+grant, or the query fails, the `modules` key is left out of the result. An
+empty list is only ever returned for "in no module". Nothing is written.
+
+**Why not REST for modules.** Plane's work-item serializer in the public API
+has no module field (the model's own columns, plus assignees and labels).
+The only REST route is `…/modules/<id>/module-issues/`, the items of one
+module: one request per module per lookup, against a limit of 60 requests a
+minute. The existing role had no grant on the module tables, so a new,
+optional, read-only grant is needed. `verify` reports its presence as
+information and does not fail without it, so existing deployments keep
+passing.
+
+**How it was checked.** Plane's behaviour: by reading its source at v1.3.1
+(`api/serializers/issue.py`, `api/views/issue.py`, `utils/paginator.py`,
+`db/models/module.py`); not run against a Plane instance. The SQL: executed
+against a throwaway Postgres 16 with a minimal stand-in schema (not Plane's
+real one), with and without the grant.
+
+**Known limits.**
+- Archived modules are included; modules or memberships that were deleted
+  are not.
+- A start date after the target date is refused here only when both are
+  sent in the same call, which is also all Plane checks.
+- Whether Plane 1.2.3 has the same columns and list behaviour is unknown.
+
+**Noticed, not acted on.** Plane v1.3.1's public API now has a work-item
+relations endpoint. This server still writes relations to the database
+(decided when the API had none). Moving them to REST would remove a
+database write and is worth a separate look.

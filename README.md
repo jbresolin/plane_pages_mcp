@@ -115,10 +115,10 @@ configured id — simpler, and attribution stays accurate.
 | `create_project(workspace, name, identifier, description?, lead?, visibility="private")` | **`workspace` required.** Returns id, identifier, `visibility`, `lead`, `notes`. Identifier: 1–10 letters/digits (Plane's UI rule), stored uppercase; a taken identifier or name gets a message saying which. `lead` (email or exact display name; default `DEFAULT_PROJECT_LEAD`) is added as project **Admin**; workspace Guests are refused before anything is created. `visibility="private"` needs DB access plus the `projects(network)` grant (see Database role) and is refused up front without them. **Read `notes`**: they say if the lead wasn't added or the project couldn't be made private, and how to fix it. The API key's user must be a workspace Admin/Member. |
 | `add_project_member(workspace, project, member, role)` | **`workspace` required.** Add a workspace Admin/Member (email or exact display name) as `admin` or `member`. Guests are refused. |
 | `invite_workspace_member(workspace, email, role)` | **`workspace` required.** Invite someone who is not yet in the workspace, as `admin`, `member` or `guest`. **Plane sends no email**: read `notes` for what the person must do. The API key's user must be a workspace Admin. See docs/decisions.md 2026-12-06. |
-| `list_work_items(project, workspace?, state_name?, assignee?, limit=50)` | Issues with sequence id (`TEST-42`), state/assignee **names** (not UUIDs), priority. |
-| `get_work_item(item, project, workspace?)` | Full detail; `item` = `TEST-42` or UUID; description as markdown; `parent` (as a sequence ref) and `sub_issues_count`. |
-| `create_work_item(project, title, workspace, description?, state_name?, priority?, assignees?, labels?, parent?)` | **`workspace` required**; human names resolved to UUIDs. `parent` (a `TEST-42`/UUID ref) creates a **sub-work-item**. |
-| `update_work_item(item, project, workspace?, …, parent?)` | Partial update; only supplied fields are sent. `parent` re-parents into a sub-work-item. |
+| `list_work_items(project, workspace?, state_name?, assignee?, limit=50, due_before?, open_only=False)` | Issues with sequence id (`TEST-42`), state/assignee **names** (not UUIDs), priority, `start_date`, `target_date`, and `modules` (see below). `due_before` (YYYY-MM-DD) keeps items whose target date is earlier; `open_only` drops completed/cancelled ones; both together = overdue. Plane cannot filter by date, so this is done here over the full listing (`truncated` says if it was not all read). |
+| `get_work_item(item, project, workspace?)` | Full detail; `item` = `TEST-42` or UUID; description as markdown; `parent` (as a sequence ref), `sub_issues_count`, `start_date`, `target_date`, and `modules` (see below). |
+| `create_work_item(project, title, workspace, description?, state_name?, priority?, assignees?, labels?, parent?, start_date?, target_date?)` | **`workspace` required**; human names resolved to UUIDs. `parent` (a `TEST-42`/UUID ref) creates a **sub-work-item**. Dates are `YYYY-MM-DD`. |
+| `update_work_item(item, project, workspace?, …, parent?, start_date?, target_date?)` | Partial update; only supplied fields are sent. `parent` re-parents into a sub-work-item. A date sets it, `null` clears it, leaving it out keeps it. |
 | `list_states(project, workspace?)` / `list_labels(project, workspace?)` | Discover valid state/label names. |
 | `list_comments(item, project, workspace?)` | Comments with body as markdown, `actor` as a name, `edited` flag. |
 | `add_comment(item, body, project, workspace?, format="markdown")` | Add a comment (markdown or HTML). |
@@ -150,6 +150,15 @@ directional — "`item <relation_type> related_item`" — and accepts: `blocks`,
 `finish_before`, `finish_after`, `implements`, `implemented_by` (Plane stores the
 canonical direction; the inverse label is shown on the other item). Parent/child
 hierarchy is separate — use `parent` on create/update for sub-work-items.
+
+**Modules of a work item.** Plane's REST API does not say which modules a
+work item is in (only the reverse: the items of one module). `get_work_item`
+and `list_work_items` therefore read them from the database, read-only, in
+one query, and only if the role has
+`GRANT SELECT ON modules, module_issues` (see Database role). Each work item
+then has `modules: [{"id", "name"}, …]`, with `[]` for "in no module".
+**Without the database or the grant the `modules` key is absent**, which
+means "unknown", not "none". `verify` reports which case applies.
 
 Content accepts **markdown** (default; CommonMark via `markdown-it-py`, with
 tables + strikethrough — a bullet list may follow a paragraph line without a
@@ -353,6 +362,9 @@ GRANT SELECT, INSERT, DELETE ON issue_relations TO plane_pages;
 -- so the MCP sets this one column itself. Without it, create_project refuses
 -- visibility="private" (the default) before creating anything.
 GRANT UPDATE (network, updated_at) ON projects TO plane_pages;
+-- optional: lets get_work_item / list_work_items report each work item's
+-- modules (read-only). Without it their results have no `modules` key.
+GRANT SELECT ON modules, module_issues TO plane_pages;
 -- no other tables
 ```
 

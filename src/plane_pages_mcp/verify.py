@@ -265,6 +265,7 @@ def _verify_pages(cfg: Config, report: _Report) -> None:
 
     _verify_presence(cfg, report)
     _verify_project_visibility_grant(cfg, report)
+    _verify_work_item_modules_grant(cfg, report)
 
 
 def _verify_project_visibility_grant(cfg: Config, report: _Report) -> None:
@@ -282,6 +283,31 @@ def _verify_project_visibility_grant(cfg: Config, report: _Report) -> None:
             "" if granted else
             "create_project will refuse visibility=\"private\" — grant with: "
             + PROJECT_NETWORK_GRANT,
+        )
+
+
+def _verify_work_item_modules_grant(cfg: Config, report: _Report) -> None:
+    """Can get_work_item / list_work_items say which modules an item is in?
+
+    Optional, so a missing grant is reported as information, not a failure:
+    the tools then leave the ``modules`` key out of their results.
+    """
+    from .db import WORK_ITEM_MODULES_GRANT, WORK_ITEM_MODULES_GRANT_SQL
+
+    def has_grant() -> bool:
+        with psycopg.connect(cfg.database_url) as conn:
+            return bool(conn.execute(WORK_ITEM_MODULES_GRANT_SQL).fetchone()[0])
+
+    granted = _guard(report, "SELECT grant on modules, module_issues", has_grant)
+    if granted is _FAILED:
+        return
+    if granted:
+        report.info("work-item modules", "readable — work items report their modules")
+    else:
+        report.info(
+            "work-item modules",
+            "NOT readable — work items are returned without the `modules` key. "
+            "To enable: " + WORK_ITEM_MODULES_GRANT,
         )
 
 

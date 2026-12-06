@@ -24,7 +24,18 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
-from . import auth, comments, containers, convert, members, pipeline, projects, relations, workitems
+from . import (
+    auth,
+    comments,
+    containers,
+    convert,
+    members,
+    pipeline,
+    projects,
+    relations,
+    work_item_modules,
+    workitems,
+)
 from .authorization import CallerAuthorizationMiddleware, DatabaseWorkspaceLookup
 from .config import Config
 from .containers import ContainerError
@@ -423,6 +434,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
         state_name: str | None = None,
         assignee: str | None = None,
         limit: int = 50,
+        due_before: str | None = None,
+        open_only: bool = False,
     ) -> dict:
         """List work items (issues) in a project (REST).
 
@@ -433,16 +446,32 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             state_name: optional state name filter (e.g. "In Progress").
             assignee: optional assignee display-name/email filter.
             limit: max items (default 50).
+            due_before: optional date (YYYY-MM-DD): only items whose target
+                date is earlier than this day. Items with no target date are
+                left out.
+            open_only: only items whose state is not completed or cancelled.
 
-        States and assignees are returned as names, not UUIDs.
+        Overdue items: due_before=<today's date> with open_only=true.
+        States and assignees are returned as names, not UUIDs. Each item has
+        start_date and target_date (YYYY-MM-DD or null). `modules` (id and
+        name of each module the item is in) is present only when this server
+        can read modules; if the key is absent, the modules are unknown.
         """
         try:
-            return workitems.list_work_items(
+            result = workitems.list_work_items(
                 rest, _slug(workspace), project,
                 state=state_name, assignee=assignee, limit=_clamp(limit, 200),
+                due_before=due_before, open_only=open_only,
             )
         except (RestError, WorkItemError, WorkspaceUnset) as exc:
             return _error(str(exc))
+        modules = work_item_modules.modules_by_work_item(
+            state.db, [work_item["id"] for work_item in result["work_items"]]
+        )
+        if modules is not None:
+            for work_item in result["work_items"]:
+                work_item["modules"] = modules[work_item["id"]]
+        return result
 
     @mcp.tool
     def get_work_item(item: str, project: str, workspace: str | None = None) -> dict:
@@ -454,9 +483,13 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             workspace: workspace slug; defaults to the server's configured
                 WORKSPACE_SLUG when omitted.
 
-        Description is returned as markdown; state/assignees/labels as names.
+        Description is returned as markdown; state/assignees/labels as names;
+        start_date and target_date as YYYY-MM-DD or null.
         When the DB subsystem is enabled, a `relations` list is included
         (relations live outside the REST API — see link_work_items).
+        `modules` (id and name of each module the item is in) is present only
+        when this server can read modules; if the key is absent, the modules
+        are unknown, which is not the same as "in no module".
         """
         try:
             result = workitems.get_work_item(rest, _slug(workspace), project, item)
@@ -464,6 +497,9 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             return _error(str(exc))
         if state.db is not None:
             result["relations"] = relations.for_issue(state.db, result["id"])
+        modules = work_item_modules.modules_by_work_item(state.db, [result["id"]])
+        if modules is not None:
+            result["modules"] = modules[result["id"]]
         return result
 
     @mcp.tool
@@ -477,6 +513,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
         assignees: list[str] | None = None,
         labels: list[str] | None = None,
         parent: str | None = None,
+        start_date: str | None = None,
+        target_date: str | None = None,
     ) -> dict:
         """Create a work item (issue) via REST.
 
@@ -492,6 +530,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             labels: optional list of label names.
             parent: optional parent work item (sequence ref like "TEST-42" or a
                 UUID) — set it to create this item as a sub-work-item.
+            start_date: optional start date, YYYY-MM-DD.
+            target_date: optional due date, YYYY-MM-DD.
 
         Unknown state/priority/assignee/label/parent names return an error
         listing the valid options.
@@ -503,6 +543,7 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
                 rest, workspace, project,
                 title=title, description=description, state=state_name,
                 priority=priority, assignees=assignees, labels=labels, parent=parent,
+                start_date=start_date, target_date=target_date,
             )
         except (RestError, WorkItemError, convert.ContentError) as exc:
             return _error(str(exc))
@@ -519,6 +560,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
         assignees: list[str] | None = None,
         labels: list[str] | None = None,
         parent: str | None = None,
+        start_date: str | None = workitems.UNCHANGED,
+        target_date: str | None = workitems.UNCHANGED,
     ) -> dict:
         """Partially update a work item (REST).
 
@@ -533,12 +576,15 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
                 any subset to change. Unknown names error with valid options.
             parent: re-parent under this work item (sequence ref or UUID) to make
                 it a sub-work-item.
+            start_date / target_date: a date (YYYY-MM-DD) sets it; null clears
+                it; leave the argument out to keep the current date.
         """
         try:
             return workitems.update_work_item(
                 rest, _slug(workspace), project, item,
                 title=title, description=description, state=state_name,
                 priority=priority, assignees=assignees, labels=labels, parent=parent,
+                start_date=start_date, target_date=target_date,
             )
         except (RestError, WorkItemError, WorkspaceUnset, convert.ContentError) as exc:
             return _error(str(exc))

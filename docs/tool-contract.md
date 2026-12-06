@@ -1,13 +1,13 @@
 # Tool contract
 
-**Contract version:** 1.0.0
+**Contract version:** 1.1.0
 
 This is the contract between plane_pages_mcp and the programs that call it
 (Bajabot first). It lists every tool, its arguments, the exact shape of its
 result, and how it fails. A client pins a contract version and can rely on
 everything written here for that version.
 
-- Server release that introduced this version: 0.4.0.
+- Server release that introduced this version: 0.4.0 (1.0.0 was never released on its own).
 - Guarded by tests: `tests/test_tool_contract.py` fails when a tool's
   signature changes while this version stays the same, when a tool is missing
   from this document, or when a signature printed here differs from the code.
@@ -150,6 +150,16 @@ given server (and, for a service token, for that token).
 }
 ```
 
+- **The `modules` key of a work item** lists the modules the item belongs to,
+  as `[{"id": "uuid", "name": "Engine"}, ...]` sorted by name. `[]` means the
+  item is in no module. **The key is absent when the server cannot read
+  modules** (no database subsystem, the database role lacks
+  `SELECT` on `modules` and `module_issues`, or the lookup failed). Absent
+  means *unknown*: a client that decides anything from an item's modules
+  must treat a missing key as "cannot tell", never as "none". Within one
+  result the key is on every work item or on none.
+- Dates (`start_date`, `target_date`, `due_before`) are calendar days written
+  `YYYY-MM-DD`, with no time and no time zone.
 - Timestamps written `"…"` are passed through from Plane as it sent them
   (ISO 8601 text), or `null`.
 - Markdown sent to any tool treats tag-like text as text, not HTML (see
@@ -488,7 +498,7 @@ Read-only. Work items of a project. States and assignees are names, not UUIDs.
 Signature:
 
 ```text
-list_work_items(project: str, workspace: str | None = None, state_name: str | None = None, assignee: str | None = None, limit: int = 50) -> dict
+list_work_items(project: str, workspace: str | None = None, state_name: str | None = None, assignee: str | None = None, limit: int = 50, due_before: str | None = None, open_only: bool = False) -> dict
 ```
 
 Arguments:
@@ -497,7 +507,21 @@ Arguments:
 - `workspace`: workspace slug. Omitted or empty: the server's `WORKSPACE_SLUG` default.
 - `state_name`: keep only this state (case-insensitive name).
 - `assignee`: keep only items assigned to this display name or email (case-insensitive).
-- `limit`: 1 to 200 (clamped).
+- `limit`: 1 to 200 (clamped). Applied after all filters.
+- `due_before`: a date. Keep only items whose `target_date` is **earlier than**
+  this day. Items without a target date are left out.
+- `open_only`: keep only items whose state group is not `completed` or
+  `cancelled`.
+
+Overdue work items are `due_before=<today>` with `open_only=true`. The client
+supplies "today" (in its own time zone); the server has no notion of it.
+
+Plane's REST API cannot filter work items by date or state, so all filters
+are applied by this server to the project's listing. With `due_before` or
+`open_only` the server reads every page of that listing (at most 5 requests)
+and reports in `truncated` whether it saw everything. Without them it reads
+the first page only, as in 1.0.0 (Plane's default page holds up to 1000
+items).
 
 Result:
 
@@ -513,10 +537,16 @@ Result:
       "state": "In Progress",       // or null
       "assignees": ["Ana"],
       "priority": "high",           // urgent | high | medium | low | none
-      "updated_at": "2026-12-06T12:00:00Z"
+      "start_date": "2026-12-01",   // or null
+      "target_date": "2026-12-14",  // or null
+      "updated_at": "2026-12-06T12:00:00Z",
+      "modules": [{"id": "uuid", "name": "Engine"}]   // key absent = unknown (see Conventions)
     }
   ],
-  "count": 1
+  "count": 1,
+  "truncated": false              // only present with due_before or open_only;
+                                  // true = the project has more items than were read,
+                                  // so matching items may be missing
 }
 ```
 
@@ -524,11 +554,12 @@ Tool errors (`{"error": "…"}`):
 
 - no workspace given and no server default; unknown workspace
 - project not found in the workspace (the message lists the available identifiers)
+- `due_before` is not a `YYYY-MM-DD` date
 - Plane REST failure (403 when the server's Plane user is not a member of the project, 429 after the retry budget, any other non-2xx)
 
 ### `get_work_item`
 
-Read-only. One work item in full. `relations` is present only when the database subsystem is enabled.
+Read-only. One work item in full. `relations` is present only when the database subsystem is enabled; `modules` only when the server can read modules.
 
 Signature:
 
@@ -557,12 +588,15 @@ Result:
   "labels": ["bug"],
   "parent": "RACE-7",              // or null
   "sub_issues_count": 0,           // or null
+  "start_date": "2026-12-01",      // or null
+  "target_date": "2026-12-14",     // or null
   "created_at": "…",
   "updated_at": "…",
   "description": "markdown",
   "relations": [                   // only with the database subsystem
     {"relation": "blocked_by", "related_item": "RACE-9"}
-  ]
+  ],
+  "modules": [{"id": "uuid", "name": "Engine"}]   // key absent = unknown (see Conventions)
 }
 ```
 
@@ -580,7 +614,7 @@ Writes. Create a work item.
 Signature:
 
 ```text
-create_work_item(project: str, title: str, workspace: str, description: str | None = None, state_name: str | None = None, priority: str | None = None, assignees: list[str] | None = None, labels: list[str] | None = None, parent: str | None = None) -> dict
+create_work_item(project: str, title: str, workspace: str, description: str | None = None, state_name: str | None = None, priority: str | None = None, assignees: list[str] | None = None, labels: list[str] | None = None, parent: str | None = None, start_date: str | None = None, target_date: str | None = None) -> dict
 ```
 
 Arguments:
@@ -594,6 +628,7 @@ Arguments:
 - `assignees`: member display names or emails.
 - `labels`: label names.
 - `parent`: parent work item (reference or UUID); makes this a sub-work-item.
+- `start_date`, `target_date`: dates (`YYYY-MM-DD`). Omitted or null: no date.
 
 Result:
 
@@ -612,6 +647,7 @@ Tool errors (`{"error": "…"}`):
 - empty `workspace`
 - project not found in the workspace (the message lists the available identifiers)
 - unknown state, priority, assignee, label or parent (the message lists the valid options)
+- a date not written `YYYY-MM-DD`; `start_date` after `target_date`
 - Plane REST failure (403 when the server's Plane user is not a member of the project, 429 after the retry budget, any other non-2xx)
 
 ### `update_work_item`
@@ -621,7 +657,7 @@ Writes. Change some fields of a work item. Only the fields supplied are sent.
 Signature:
 
 ```text
-update_work_item(item: str, project: str, workspace: str | None = None, title: str | None = None, description: str | None = None, state_name: str | None = None, priority: str | None = None, assignees: list[str] | None = None, labels: list[str] | None = None, parent: str | None = None) -> dict
+update_work_item(item: str, project: str, workspace: str | None = None, title: str | None = None, description: str | None = None, state_name: str | None = None, priority: str | None = None, assignees: list[str] | None = None, labels: list[str] | None = None, parent: str | None = None, start_date: str | None = 'unchanged', target_date: str | None = 'unchanged') -> dict
 ```
 
 Arguments:
@@ -631,6 +667,7 @@ Arguments:
 - `workspace`: workspace slug. Omitted or empty: the server's `WORKSPACE_SLUG` default.
 - `title`, `description`, `state_name`, `priority`, `assignees`, `labels`: any subset; same meaning as in `create_work_item`. `assignees` and `labels` replace the current lists.
 - `parent`: re-parent under this work item (reference or UUID).
+- `start_date`, `target_date`: a date (`YYYY-MM-DD`) sets it; **`null` clears it**; leaving the argument out keeps the current date. (The default shown in the signature, `'unchanged'`, is how the server tells "left out" from `null`; clients should omit the argument and not send that word.)
 
 Result:
 
@@ -638,7 +675,7 @@ Result:
 {
   "id": "uuid",
   "sequence_id": "RACE-42",
-  "updated_fields": ["name", "priority"]   // Plane field names, sorted
+  "updated_fields": ["name", "priority", "target_date"]   // Plane field names, sorted
 }
 ```
 
@@ -649,6 +686,7 @@ Tool errors (`{"error": "…"}`):
 - work item not found; `item` is neither a UUID nor a reference like `RACE-42`
 - no fields supplied
 - unknown state, priority, assignee, label or parent (the message lists the valid options)
+- a date not written `YYYY-MM-DD`; `start_date` after `target_date` when both are sent in the same call
 - Plane REST failure (403 when the server's Plane user is not a member of the project, 429 after the retry budget, any other non-2xx)
 
 ### `list_states`
@@ -1319,6 +1357,20 @@ A change to a result shape does not alter a signature, so no test can notice
 it. It still needs steps 2 to 4: the same version rules apply.
 
 ## Change log
+
+### 1.1.0 (server 0.4.0, 2026-12-06)
+
+Additions only; a client written for 1.0.0 keeps working.
+
+- `get_work_item` and `list_work_items`: each work item has `start_date` and
+  `target_date`, and, when the server can read modules, `modules` (see
+  "Conventions used below": an absent key means unknown).
+- `list_work_items`: new optional arguments `due_before` and `open_only`, and
+  the result key `truncated` when either is used.
+- `create_work_item`: new optional arguments `start_date`, `target_date`.
+- `update_work_item`: new optional arguments `start_date`, `target_date`
+  (`null` clears); `updated_fields` can now name them.
+- No new tools, so service-token configuration is unaffected.
 
 ### 1.0.0 (server 0.4.0, 2026-12-06)
 

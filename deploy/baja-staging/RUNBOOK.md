@@ -83,14 +83,29 @@ GRANT SELECT ON pages, project_pages, projects, workspaces, users, issues TO pla
 GRANT INSERT, UPDATE ON pages, project_pages TO plane_pages;
 GRANT SELECT, INSERT, DELETE ON issue_relations TO plane_pages;
 GRANT UPDATE (network, updated_at) ON projects TO plane_pages;
+GRANT SELECT ON modules, module_issues TO plane_pages;
 SQL
 ```
 
-Expect: `CREATE ROLE` and four `GRANT` lines, no `ERROR`.
+Expect: `CREATE ROLE` and five `GRANT` lines, no `ERROR`.
 
 Why `issues` is not optional here: before a service token may use a page id
 or a work-item id, the server looks up which workspace owns it. That lookup
 reads `pages` and `issues`.
+
+Why the last grant matters for Bajabot: it lets work items report which
+modules (areas) they belong to. Bajabot uses that to decide what an area lead
+may change. Without it, work items come back with no `modules` key and
+Bajabot cannot make that decision. The grant is read-only.
+
+If the role was created from an older version of this runbook, add just
+that grant:
+
+```bash
+docker exec -i "$PLANE_DB_CONTAINER" psql -v ON_ERROR_STOP=1 \
+  -U "$PLANE_DB_SUPERUSER" -d "$PLANE_DB_NAME" \
+  -c 'GRANT SELECT ON modules, module_issues TO plane_pages;'
+```
 
 If the role already exists (a second attempt), replace the `CREATE ROLE` line
 with `ALTER ROLE plane_pages PASSWORD '$PAGES_DB_PASSWORD';` and run again.
@@ -235,7 +250,10 @@ verify: ALL CHECKS PASSED
 ```
 
 and, in the auth section, `active auth modes — service-tokens` with
-`token 'bajabot' — workspaces ['baja-sul'], 11 tools`.
+`token 'bajabot' — workspaces ['baja-sul'], 11 tools`. In the pages section,
+look for `work-item modules — readable`. If it says `NOT readable`, verify
+still passes, but Bajabot's area-lead checks will not work: run the single
+grant from step 2 and run verify again.
 
 `verify` only reads, with one exception that touches no Plane data: it sends
 `<p>ping</p>` to Plane's converter and looks at the answer.

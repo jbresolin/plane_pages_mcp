@@ -68,6 +68,16 @@ PROJECT_NETWORK_GRANT_SQL = (
 PROJECT_NETWORK_GRANT = "GRANT UPDATE (network, updated_at) ON projects TO <role>"
 
 
+# Can the current role read which modules a work item belongs to
+# (Database.modules_of_issues)? Plane's REST API does not report a work
+# item's modules, so they are read here, and only when this grant exists.
+WORK_ITEM_MODULES_GRANT_SQL = (
+    "SELECT has_table_privilege(current_user, 'modules', 'SELECT') "
+    "AND has_table_privilege(current_user, 'module_issues', 'SELECT') AS allowed"
+)
+WORK_ITEM_MODULES_GRANT = "GRANT SELECT ON modules, module_issues TO <role>"
+
+
 class DuplicateRelationError(RuntimeError):
     """A relation already exists between these two work items in this direction."""
 
@@ -524,6 +534,39 @@ class Database:
                 """,
                 (issue_id, issue_id),
             ).fetchall()
+
+    def can_read_work_item_modules(self) -> bool:
+        """True if this role holds the grant modules_of_issues needs."""
+        with self._conn() as conn:
+            return bool(conn.execute(WORK_ITEM_MODULES_GRANT_SQL).fetchone()["allowed"])
+
+    def modules_of_issues(self, issue_ids: list[str]) -> dict[str, list[dict[str, str]]]:
+        """For each given work item, the modules it belongs to, sorted by name.
+
+        Returns {issue uuid: [{"id": module uuid, "name": module name}, ...]}.
+        A work item in no module is simply missing from the result. Read-only;
+        needs ``GRANT SELECT ON modules, module_issues``.
+        """
+        if not issue_ids:
+            return {}
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT mi.issue_id, m.id AS module_id, m.name AS module_name
+                FROM module_issues mi
+                JOIN modules m ON m.id = mi.module_id
+                WHERE mi.issue_id = ANY(%s::uuid[])
+                  AND mi.deleted_at IS NULL AND m.deleted_at IS NULL
+                ORDER BY m.name, m.id
+                """,
+                (list(issue_ids),),
+            ).fetchall()
+        modules: dict[str, list[dict[str, str]]] = {}
+        for row in rows:
+            modules.setdefault(str(row["issue_id"]), []).append(
+                {"id": str(row["module_id"]), "name": row["module_name"]}
+            )
+        return modules
 
     def can_set_project_network(self) -> bool:
         """True if this role holds the grant set_project_network needs."""
