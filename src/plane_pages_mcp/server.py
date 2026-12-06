@@ -7,9 +7,11 @@ A missing PAT never breaks pages and a missing DB never breaks work items;
 degraded capability is logged at startup and reported by ``verify``.
 
 Transport:
-  * http  — streamable HTTP on 0.0.0.0:8300/mcp, protected by GitHub OAuth
-            (FastMCP GitHubProvider) + a GitHub-login allowlist. Unauthenticated
-            requests get a spec-shaped 401 with a WWW-Authenticate header.
+  * http  — streamable HTTP on 0.0.0.0:8300/mcp. People sign in with GitHub
+            OAuth (FastMCP GitHubProvider) + a GitHub-login allowlist; programs
+            present a service token limited to some tools and workspaces.
+            Either mode or both may be configured (auth.py, authorization.py).
+            Unauthenticated requests get a spec-shaped 401.
   * stdio — for on-box use (docker exec, Claude Code); no network auth.
 """
 
@@ -22,7 +24,19 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
-from . import auth, comments, containers, convert, members, pipeline, projects, relations, workitems
+from . import (
+    auth,
+    comments,
+    containers,
+    convert,
+    members,
+    pipeline,
+    projects,
+    relations,
+    work_item_modules,
+    workitems,
+)
+from .authorization import CallerAuthorizationMiddleware, DatabaseWorkspaceLookup
 from .config import Config
 from .containers import ContainerError
 from .db import Database, NotFoundError
@@ -33,6 +47,7 @@ from .members import MemberError
 from .projects import ProjectError
 from .relations import RelationError
 from .rest import PlaneREST, RestError
+from .service_tokens import ServiceTokenRegistry
 from .workitems import WorkItemError
 
 log = logging.getLogger("plane_pages_mcp")
@@ -111,10 +126,24 @@ def build_mcp(state: AppState, auth_provider=None) -> FastMCP:
     if state.db is not None:
         _register_relation_tools(mcp, state)
 
-    # Identity allowlist gate (http/OAuth only). GitHubProvider proves *who* the
-    # caller is; this decides *whether* they're allowed — applied globally.
+    # The gate in front of every tool list and call (http only; stdio has no
+    # auth). The auth provider proves *who* the caller is; this decides *what*
+    # they may do: the GitHub-login allowlist for people, the token's tools
+    # and workspaces for programs.
     if auth_provider is not None:
-        mcp.add_middleware(auth.AllowlistMiddleware(state.cfg.allowed_github_logins))
+        cfg = state.cfg
+        mcp.add_middleware(CallerAuthorizationMiddleware(
+            github_allowlist=(
+                auth.AllowlistMiddleware(cfg.allowed_github_logins)
+                if cfg.github_auth_enabled else None
+            ),
+            service_tokens=(
+                ServiceTokenRegistry(cfg.service_tokens)
+                if cfg.service_token_auth_enabled else None
+            ),
+            default_workspace=cfg.workspace_slug,
+            lookup=DatabaseWorkspaceLookup(state.db),
+        ))
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> PlainTextResponse:
@@ -374,12 +403,39 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             return _error(str(exc))
 
     @mcp.tool
+    def invite_workspace_member(workspace: str, email: str, role: str) -> dict:
+        """Invite a person who is not yet in the workspace, by email (REST).
+
+        Args:
+            workspace: workspace slug — REQUIRED.
+            email: the person's email address (stored lowercase).
+            role: "admin", "member" or "guest": their workspace role once they accept.
+
+        Plane sends NO email for this. Always read ``notes``: they say what the
+        person must do to accept. Until then they are not a member, so
+        add_project_member cannot find them. Needs an API key whose user is a
+        workspace Admin.
+        """
+        if not workspace:
+            return _error("workspace is required for invite_workspace_member")
+        try:
+            result = members.invite_workspace_member(
+                rest, workspace, email, role, web_url=state.cfg.web_url
+            )
+        except (MemberError, RestError) as exc:
+            return _error(str(exc))
+        log.info("invited a new %s to workspace %s", result["role"], workspace)
+        return result
+
+    @mcp.tool
     def list_work_items(
         project: str,
         workspace: str | None = None,
         state_name: str | None = None,
         assignee: str | None = None,
         limit: int = 50,
+        due_before: str | None = None,
+        open_only: bool = False,
     ) -> dict:
         """List work items (issues) in a project (REST).
 
@@ -390,16 +446,32 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             state_name: optional state name filter (e.g. "In Progress").
             assignee: optional assignee display-name/email filter.
             limit: max items (default 50).
+            due_before: optional date (YYYY-MM-DD): only items whose target
+                date is earlier than this day. Items with no target date are
+                left out.
+            open_only: only items whose state is not completed or cancelled.
 
-        States and assignees are returned as names, not UUIDs.
+        Overdue items: due_before=<today's date> with open_only=true.
+        States and assignees are returned as names, not UUIDs. Each item has
+        start_date and target_date (YYYY-MM-DD or null). `modules` (id and
+        name of each module the item is in) is present only when this server
+        can read modules; if the key is absent, the modules are unknown.
         """
         try:
-            return workitems.list_work_items(
+            result = workitems.list_work_items(
                 rest, _slug(workspace), project,
                 state=state_name, assignee=assignee, limit=_clamp(limit, 200),
+                due_before=due_before, open_only=open_only,
             )
         except (RestError, WorkItemError, WorkspaceUnset) as exc:
             return _error(str(exc))
+        modules = work_item_modules.modules_by_work_item(
+            state.db, [work_item["id"] for work_item in result["work_items"]]
+        )
+        if modules is not None:
+            for work_item in result["work_items"]:
+                work_item["modules"] = modules[work_item["id"]]
+        return result
 
     @mcp.tool
     def get_work_item(item: str, project: str, workspace: str | None = None) -> dict:
@@ -411,9 +483,13 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             workspace: workspace slug; defaults to the server's configured
                 WORKSPACE_SLUG when omitted.
 
-        Description is returned as markdown; state/assignees/labels as names.
+        Description is returned as markdown; state/assignees/labels as names;
+        start_date and target_date as YYYY-MM-DD or null.
         When the DB subsystem is enabled, a `relations` list is included
         (relations live outside the REST API — see link_work_items).
+        `modules` (id and name of each module the item is in) is present only
+        when this server can read modules; if the key is absent, the modules
+        are unknown, which is not the same as "in no module".
         """
         try:
             result = workitems.get_work_item(rest, _slug(workspace), project, item)
@@ -421,6 +497,9 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             return _error(str(exc))
         if state.db is not None:
             result["relations"] = relations.for_issue(state.db, result["id"])
+        modules = work_item_modules.modules_by_work_item(state.db, [result["id"]])
+        if modules is not None:
+            result["modules"] = modules[result["id"]]
         return result
 
     @mcp.tool
@@ -434,6 +513,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
         assignees: list[str] | None = None,
         labels: list[str] | None = None,
         parent: str | None = None,
+        start_date: str | None = None,
+        target_date: str | None = None,
     ) -> dict:
         """Create a work item (issue) via REST.
 
@@ -449,6 +530,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
             labels: optional list of label names.
             parent: optional parent work item (sequence ref like "TEST-42" or a
                 UUID) — set it to create this item as a sub-work-item.
+            start_date: optional start date, YYYY-MM-DD.
+            target_date: optional due date, YYYY-MM-DD.
 
         Unknown state/priority/assignee/label/parent names return an error
         listing the valid options.
@@ -460,6 +543,7 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
                 rest, workspace, project,
                 title=title, description=description, state=state_name,
                 priority=priority, assignees=assignees, labels=labels, parent=parent,
+                start_date=start_date, target_date=target_date,
             )
         except (RestError, WorkItemError, convert.ContentError) as exc:
             return _error(str(exc))
@@ -476,6 +560,8 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
         assignees: list[str] | None = None,
         labels: list[str] | None = None,
         parent: str | None = None,
+        start_date: str | None = workitems.UNCHANGED,
+        target_date: str | None = workitems.UNCHANGED,
     ) -> dict:
         """Partially update a work item (REST).
 
@@ -490,12 +576,15 @@ def _register_work_item_tools(mcp: FastMCP, state: AppState) -> None:
                 any subset to change. Unknown names error with valid options.
             parent: re-parent under this work item (sequence ref or UUID) to make
                 it a sub-work-item.
+            start_date / target_date: a date (YYYY-MM-DD) sets it; null clears
+                it; leave the argument out to keep the current date.
         """
         try:
             return workitems.update_work_item(
                 rest, _slug(workspace), project, item,
                 title=title, description=description, state=state_name,
                 priority=priority, assignees=assignees, labels=labels, parent=parent,
+                start_date=start_date, target_date=target_date,
             )
         except (RestError, WorkItemError, WorkspaceUnset, convert.ContentError) as exc:
             return _error(str(exc))
@@ -842,11 +931,16 @@ def _error(message: str) -> dict:
 def _capability_line(cfg: Config) -> str:
     pages = "on" if cfg.pages_enabled else "OFF (no DATABASE_URL)"
     rest = "on" if cfg.rest_enabled else "OFF (no PLANE_BASE_URL/PLANE_API_KEY)"
-    auth_str = (
-        f"github-oauth ({len(cfg.allowed_github_logins)} allowed logins)"
-        if cfg.auth_enabled
-        else "none (stdio)"
-    )
+    if not cfg.auth_enabled:
+        auth_str = "none (stdio)"
+    else:
+        modes = []
+        if cfg.github_auth_enabled:
+            modes.append(f"github-oauth ({len(cfg.allowed_github_logins)} allowed logins)")
+        if cfg.service_token_auth_enabled:
+            names = ", ".join(token.name for token in cfg.service_tokens)
+            modes.append(f"service-tokens ({names})")
+        auth_str = " + ".join(modes)
     return f"capabilities: pages={pages}, work_items={rest}, auth={auth_str}"
 
 
@@ -868,15 +962,15 @@ def run(cfg: Config) -> None:
             state.close()
         return
 
-    # http: GitHub OAuth + identity allowlist. FastMCP installs the auth ASGI
-    # middleware (spec-shaped 401 + WWW-Authenticate, discovery routes); our
-    # AllowlistMiddleware gates tool list/call by GitHub login.
+    # http: GitHub OAuth and/or service tokens. FastMCP installs the auth ASGI
+    # middleware (spec-shaped 401, and the OAuth discovery routes when GitHub
+    # is on); CallerAuthorizationMiddleware gates every tool list and call.
     auth_provider = auth.build_auth(cfg)
     mcp = build_mcp(state, auth_provider=auth_provider)
     log.info(_capability_line(cfg))
     app = mcp.http_app(path=cfg.mcp_path)
     log.info("starting plane_pages_mcp on http://%s:%s%s (public: %s)",
-             cfg.host, cfg.port, cfg.mcp_path, cfg.public_base_url)
+             cfg.host, cfg.port, cfg.mcp_path, cfg.public_base_url or "not set")
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level=cfg.log_level.lower())
     finally:

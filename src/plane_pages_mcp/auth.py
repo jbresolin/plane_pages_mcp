@@ -1,4 +1,12 @@
-"""GitHub OAuth for the http transport.
+"""Authentication for the http transport: GitHub OAuth and/or service tokens.
+
+People sign in through GitHub OAuth (below). Programs present a service token
+(service_tokens.py). ``build_auth`` composes whichever of the two is
+configured. What an authenticated caller may then do is decided in
+authorization.py.
+
+GitHub OAuth
+------------
 
 FastMCP's ``GitHubProvider`` (an OAuth proxy) authenticates *identity*; it does
 not decide *authorization*. Without a further gate, any GitHub account on Earth
@@ -18,6 +26,7 @@ import logging
 from typing import Any
 
 from fastmcp.exceptions import AuthorizationError
+from fastmcp.server.auth import AuthProvider, MultiAuth
 from fastmcp.server.auth.providers.github import GitHubProvider
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware, MiddlewareContext
@@ -25,6 +34,7 @@ from key_value.aio.stores.redis import RedisStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 
 from .config import Config
+from .service_tokens import ServiceTokenRegistry, ServiceTokenVerifier
 
 log = logging.getLogger("plane_pages_mcp.auth")
 
@@ -52,7 +62,27 @@ def build_storage(cfg: Config) -> FernetEncryptionWrapper:
     )
 
 
-def build_auth(cfg: Config) -> GitHubProvider:
+def build_auth(cfg: Config) -> AuthProvider:
+    """The auth provider for the configured mode(s).
+
+    * GitHub OAuth only: the GitHubProvider itself, exactly as before service
+      tokens existed.
+    * Service tokens only: FastMCP's MultiAuth with no OAuth server. Nothing
+      from GitHub or Redis is constructed or needed.
+    * Both: MultiAuth tries the GitHubProvider first, then the service-token
+      verifier, and accepts the first that recognises the bearer token. The
+      GitHubProvider still owns every OAuth route and discovery document.
+    """
+    github = build_github_provider(cfg) if cfg.github_auth_enabled else None
+    if not cfg.service_tokens:
+        if github is None:
+            raise ValueError("no authentication mode is configured for the http transport")
+        return github
+    verifier = ServiceTokenVerifier(ServiceTokenRegistry(cfg.service_tokens))
+    return MultiAuth(server=github, verifiers=[verifier])
+
+
+def build_github_provider(cfg: Config) -> GitHubProvider:
     """Construct the GitHubProvider with persistent, encrypted storage."""
     return GitHubProvider(
         client_id=cfg.github_client_id,
@@ -118,6 +148,10 @@ class AllowlistMiddleware(Middleware):
                 f"GitHub account {login!r} is not authorized for this server"
             )
         return login
+
+    def require_allowed_login(self) -> str:
+        """Public name for the check, used by authorization.py for GitHub callers."""
+        return self._authorize()
 
     async def on_list_tools(self, context: MiddlewareContext, call_next):
         self._authorize()

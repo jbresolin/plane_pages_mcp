@@ -16,6 +16,12 @@ Both are **multi-workspace**: one instance may host several workspaces (work,
 family business, personal), and every tool is workspace-scoped so content never
 leaks across contexts.
 
+Callers are **people**, who sign in through GitHub OAuth, and **programs**,
+which present a service token limited to chosen tools and workspaces (see
+[Authentication](#authentication-http-transport)). Programs should build
+against [docs/tool-contract.md](docs/tool-contract.md), the versioned list of
+every tool, its arguments, its result and its errors.
+
 Built with Python + [FastMCP](https://github.com/jlowin/fastmcp). Ships as one
 container to sit inside your Plane Docker Compose stack.
 
@@ -108,10 +114,11 @@ configured id — simpler, and attribution stays accurate.
 | `list_projects(workspace?)` | id, name, identifier, description. |
 | `create_project(workspace, name, identifier, description?, lead?, visibility="private")` | **`workspace` required.** Returns id, identifier, `visibility`, `lead`, `notes`. Identifier: 1–10 letters/digits (Plane's UI rule), stored uppercase; a taken identifier or name gets a message saying which. `lead` (email or exact display name; default `DEFAULT_PROJECT_LEAD`) is added as project **Admin**; workspace Guests are refused before anything is created. `visibility="private"` needs DB access plus the `projects(network)` grant (see Database role) and is refused up front without them. **Read `notes`**: they say if the lead wasn't added or the project couldn't be made private, and how to fix it. The API key's user must be a workspace Admin/Member. |
 | `add_project_member(workspace, project, member, role)` | **`workspace` required.** Add a workspace Admin/Member (email or exact display name) as `admin` or `member`. Guests are refused. |
-| `list_work_items(project, workspace?, state_name?, assignee?, limit=50)` | Issues with sequence id (`TEST-42`), state/assignee **names** (not UUIDs), priority. |
-| `get_work_item(item, project, workspace?)` | Full detail; `item` = `TEST-42` or UUID; description as markdown; `parent` (as a sequence ref) and `sub_issues_count`. |
-| `create_work_item(project, title, workspace, description?, state_name?, priority?, assignees?, labels?, parent?)` | **`workspace` required**; human names resolved to UUIDs. `parent` (a `TEST-42`/UUID ref) creates a **sub-work-item**. |
-| `update_work_item(item, project, workspace?, …, parent?)` | Partial update; only supplied fields are sent. `parent` re-parents into a sub-work-item. |
+| `invite_workspace_member(workspace, email, role)` | **`workspace` required.** Invite someone who is not yet in the workspace, as `admin`, `member` or `guest`. **Plane sends no email**: read `notes` for what the person must do. The API key's user must be a workspace Admin. See docs/decisions.md 2026-12-06. |
+| `list_work_items(project, workspace?, state_name?, assignee?, limit=50, due_before?, open_only=False)` | Issues with sequence id (`TEST-42`), state/assignee **names** (not UUIDs), priority, `start_date`, `target_date`, and `modules` (see below). `due_before` (YYYY-MM-DD) keeps items whose target date is earlier; `open_only` drops completed/cancelled ones; both together = overdue. Plane cannot filter by date, so this is done here over the full listing (`truncated` says if it was not all read). |
+| `get_work_item(item, project, workspace?)` | Full detail; `item` = `TEST-42` or UUID; description as markdown; `parent` (as a sequence ref), `sub_issues_count`, `start_date`, `target_date`, and `modules` (see below). |
+| `create_work_item(project, title, workspace, description?, state_name?, priority?, assignees?, labels?, parent?, start_date?, target_date?)` | **`workspace` required**; human names resolved to UUIDs. `parent` (a `TEST-42`/UUID ref) creates a **sub-work-item**. Dates are `YYYY-MM-DD`. |
+| `update_work_item(item, project, workspace?, …, parent?, start_date?, target_date?)` | Partial update; only supplied fields are sent. `parent` re-parents into a sub-work-item. A date sets it, `null` clears it, leaving it out keeps it. |
 | `list_states(project, workspace?)` / `list_labels(project, workspace?)` | Discover valid state/label names. |
 | `list_comments(item, project, workspace?)` | Comments with body as markdown, `actor` as a name, `edited` flag. |
 | `add_comment(item, body, project, workspace?, format="markdown")` | Add a comment (markdown or HTML). |
@@ -144,6 +151,15 @@ directional — "`item <relation_type> related_item`" — and accepts: `blocks`,
 canonical direction; the inverse label is shown on the other item). Parent/child
 hierarchy is separate — use `parent` on create/update for sub-work-items.
 
+**Modules of a work item.** Plane's REST API does not say which modules a
+work item is in (only the reverse: the items of one module). `get_work_item`
+and `list_work_items` therefore read them from the database, read-only, in
+one query, and only if the role has
+`GRANT SELECT ON modules, module_issues` (see Database role). Each work item
+then has `modules: [{"id", "name"}, …]`, with `[]` for "in no module".
+**Without the database or the grant the `modules` key is absent**, which
+means "unknown", not "none". `verify` reports which case applies.
+
 Content accepts **markdown** (default; CommonMark via `markdown-it-py`, with
 tables + strikethrough — a bullet list may follow a paragraph line without a
 blank line, matching GitHub) or raw **HTML** via `format="html"`. In markdown,
@@ -168,6 +184,7 @@ Set via environment (see [`.env.example`](.env.example)):
 | `PLANE_API_KEY` | — | **work items**; PAT, sent as header `x-api-key` |
 | `DEFAULT_PROJECT_LEAD` | — | work items; email of the person `create_project` adds as project Admin when no `lead` is given. Unset → only the service user is a member (the result says so) |
 | `WORKSPACE_SLUG` | — | **default** workspace (not a fixture); may be unset |
+| `SERVICE_TOKEN_<NAME>` | — | **http auth (programs)**; one per machine client: `sha256:<hash>:workspaces=<a,b>:tools=<x,y>`. Print the line with `plane-pages-mcp token new NAME`. See [Service tokens](#service-tokens-programs) |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | — | **http auth**; per-environment GitHub OAuth app |
 | `PUBLIC_BASE_URL` | — | **http auth**; public origin, e.g. `https://planemcp.<domain>` (no `/mcp`) |
 | `ALLOWED_GITHUB_LOGINS` | — | **http auth**; comma-separated GitHub logins allowed (case-insensitive); empty is rejected |
@@ -176,12 +193,21 @@ Set via environment (see [`.env.example`](.env.example)):
 | `PLANE_LIVE_REDIS_URL` | `REDIS_URL` | pages; Plane's Redis for `update_page`'s open-page check. Only set it if `REDIS_URL` points elsewhere (pub/sub ignores the DB number). Unset both → the check is skipped with a startup warning |
 | `STORAGE_ENCRYPTION_KEY` | — | **http auth**; encrypts OAuth state at rest (Fernet) |
 | `TOKEN_EXPIRY_SECONDS` | `604800` | http auth; FastMCP access-token lifetime (7 days) |
-| `MCP_TRANSPORT` | `http` | `http` (streamable `0.0.0.0:8300/mcp`, GitHub OAuth) or `stdio` (on-box, auth-free) |
+| `MCP_TRANSPORT` | `http` | `http` (streamable `0.0.0.0:8300/mcp`, GitHub OAuth and/or service tokens) or `stdio` (on-box, auth-free) |
 | `MCP_HOST` / `MCP_PORT` / `MCP_PATH` | `0.0.0.0` / `8300` / `/mcp` | http bind |
 | `LOG_LEVEL` | `INFO` | page content never logged above `DEBUG`; `DEBUG` also prints the OAuth claim keys once |
 
-In **http mode every `http auth` var above is required** — the server fails fast
-at startup if any is missing (a public OAuth server must not come up half-armed).
+**http mode needs at least one way in**, and each one that is switched on
+must be complete (the server fails fast at startup otherwise, because a
+public server must not come up half-armed):
+
+- **GitHub OAuth** is on when any of `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
+  `ALLOWED_GITHUB_LOGINS`, `JWT_SIGNING_KEY` or `STORAGE_ENCRYPTION_KEY` is
+  set, and also when no service token is configured. It then requires every
+  `http auth` var in the table.
+- **Service tokens** are on when at least one `SERVICE_TOKEN_<NAME>` is set.
+  With only those, none of the GitHub or OAuth-storage settings is needed.
+
 **stdio mode ignores all of them** and runs auth-free (on-box use via
 `docker exec`). `PLANE_BASE_URL` (REST instance root) is unrelated to
 `LIVE_CONVERT_URL` (internal pages converter) and to `PUBLIC_BASE_URL` (this
@@ -189,10 +215,20 @@ server's own public origin).
 
 ## Authentication (http transport)
 
-http mode is a public OAuth server: identity via **GitHub OAuth** (FastMCP's
-`GitHubProvider` proxy) and authorization via an **allowlist of GitHub logins**.
-This lets the server be added as a **claude.ai custom connector** and used across
-claude.ai web, Claude Desktop, Claude mobile, Cowork, and Claude Code.
+There are two ways in. Either can be used alone, or both together
+(`plane-pages-mcp verify` and the startup log say which are active):
+
+- **People: GitHub OAuth.** Identity via FastMCP's `GitHubProvider` proxy and
+  authorization via an **allowlist of GitHub logins**. This lets the server be
+  added as a **claude.ai custom connector** and used across claude.ai web,
+  Claude Desktop, Claude mobile, Cowork, and Claude Code. An allowed person
+  can use every tool in every workspace.
+- **Programs: service tokens.** A static bearer token per machine client,
+  limited to named tools and workspaces. See
+  [Service tokens](#service-tokens-programs) below.
+
+With both on, FastMCP's `MultiAuth` tries GitHub first and then the service
+tokens; GitHub sign-in behaves exactly as it does alone.
 
 > **Identity ≠ authorization.** GitHubProvider only proves *who* you are — without
 > the allowlist, any GitHub account on Earth could complete the flow and reach the
@@ -213,6 +249,63 @@ exactly:
 Copy each app's **Client ID** and **Client Secret** into `GITHUB_CLIENT_ID` /
 `GITHUB_CLIENT_SECRET` for that environment. Minimal scope (`read:user`) is
 enough — the server only needs your identity, not repo access.
+
+### Service tokens (programs)
+
+A program cannot click through a sign-in page, so it sends
+`Authorization: Bearer <token>` with every request. Mint one token per
+client:
+
+```bash
+plane-pages-mcp token new bajabot --workspaces baja-sul --tools read-only,add_comment
+# or, without installing anything:
+docker run --rm jbresolin/plane_pages_mcp:v0.4.0 token new bajabot --workspaces baja-sul
+```
+
+It prints the token **once**, and the line to add to this server's
+environment:
+
+```text
+SERVICE_TOKEN_BAJABOT=sha256:9f2c…e1:workspaces=baja-sul:tools=read-only,add_comment
+```
+
+- **Only the hash is configured.** The server never stores the token and
+  compares in constant time. Give the token to the client; give the line to
+  the server; restart the server.
+- **`workspaces=`** lists the workspace slugs the token may touch. There is no
+  "all" value.
+- **`tools=`** lists tool names (see
+  [docs/tool-contract.md](docs/tool-contract.md)), and/or `read-only` for
+  every tool that only reads. `--tools` defaults to `read-only`. A misspelt
+  name stops the server at startup.
+- **To change what a token may do**, edit its line and restart; the token
+  stays the same. **To revoke it**, delete the line and restart.
+
+What the server enforces for a service token, before any tool runs:
+
+- the tool list shows only the token's tools, and calling another is refused;
+- a tool with a `workspace` argument: the argument (or `WORKSPACE_SLUG` when it
+  is omitted) must be one of the token's workspaces;
+- `read_page` / `update_page`, which take only a page id: the page's owning
+  workspace is looked up first;
+- a work item passed as a UUID: its owning workspace is looked up and must be
+  the workspace of the call (`TEST-42`-style references are resolved inside
+  that workspace anyway);
+- anything that cannot be decided is refused (fail closed).
+
+The lookups use the database subsystem (`SELECT` on `pages` and `issues`). A
+server without `DATABASE_URL` therefore refuses work-item UUIDs from service
+tokens; references like `TEST-42` keep working.
+
+Each service call writes one log line, never containing the token:
+
+```text
+service call: token=bajabot tool=read_page workspace=baja-sul decision=allowed reason=ok
+```
+
+Running a second copy beside another Plane instance (for example the Baja
+one, for Bajabot): see
+[deploy/baja-staging/RUNBOOK.md](deploy/baja-staging/RUNBOOK.md).
 
 ### Security notes
 
@@ -261,13 +354,17 @@ CREATE ROLE plane_pages LOGIN PASSWORD '…';
 GRANT SELECT ON pages, project_pages, projects, workspaces TO plane_pages;
 GRANT INSERT, UPDATE ON pages, project_pages TO plane_pages;
 GRANT SELECT ON users TO plane_pages;
--- work-item relations (only if you use link_work_items / unlink_work_items):
+-- work-item relations (link_work_items / unlink_work_items), and the
+-- workspace check on work-item UUIDs passed by service tokens:
 GRANT SELECT ON issues TO plane_pages;
 GRANT SELECT, INSERT, DELETE ON issue_relations TO plane_pages;
 -- private projects (create_project): Plane v1.3.1's API ignores visibility,
 -- so the MCP sets this one column itself. Without it, create_project refuses
 -- visibility="private" (the default) before creating anything.
 GRANT UPDATE (network, updated_at) ON projects TO plane_pages;
+-- optional: lets get_work_item / list_work_items report each work item's
+-- modules (read-only). Without it their results have no `modules` key.
+GRANT SELECT ON modules, module_issues TO plane_pages;
 -- no other tables
 ```
 
@@ -303,7 +400,10 @@ not returning 200 should be dropped from the tool set (and noted here) rather
 than shipped broken. A `403` is annotated with a hint that the service user may
 not be a member of that project (workspace-level calls can still return 200).
 
-**Auth** (when `PUBLIC_BASE_URL` is set) — confirms `ALLOWED_GITHUB_LOGINS` is
+**Auth** — first reports the **active auth modes** (`github-oauth`,
+`service-tokens`, or both) and, for each service token, its name, workspaces
+and number of tools (never its hash). Then, when GitHub OAuth is configured
+and `PUBLIC_BASE_URL` is set, it confirms `ALLOWED_GITHUB_LOGINS` is
 non-empty; fetches `PUBLIC_BASE_URL/.well-known/oauth-authorization-server` and
 the protected-resource metadata for `/mcp` (expects 200 JSON naming the
 authorize/token endpoints and authorization servers); and round-trips a value
@@ -374,7 +474,7 @@ port):
 
 ```yaml
   pages-mcp:
-    image: jbresolin/plane_pages_mcp:${PAGES_MCP_RELEASE:-v0.3.0}
+    image: jbresolin/plane_pages_mcp:${PAGES_MCP_RELEASE:-v0.4.0}
     deploy: { replicas: 1, restart_policy: { condition: any } }
     ports: ["8300:8300"]
     environment:
@@ -394,6 +494,8 @@ port):
       STORAGE_ENCRYPTION_KEY: ${PAGES_MCP_STORAGE_ENCRYPTION_KEY}
       # Logical DB 1 isolates OAuth state from Plane's own Redis use (DB 0).
       REDIS_URL: redis://plane-redis:6379/1
+      # Optional: one line per machine client (see "Service tokens").
+      # SERVICE_TOKEN_BAJABOT: ${PAGES_MCP_SERVICE_TOKEN_BAJABOT}
     depends_on: [plane-db, live, plane-redis]
 ```
 
@@ -475,8 +577,15 @@ before v0.3.0 carry no labels, and the commands print `<no value>`.
 uv pip install -e '.[dev]'
 pytest   # conversions, row shaping, column coverage, config capabilities,
          # REST helpers, work-item shaping (fake REST), auth middleware,
-         # Yjs rebase + open-page check (fakes)
+         # Yjs rebase + open-page check (fakes), service tokens and both
+         # auth modes over real local HTTP (fake Plane), the tool contract
 ```
+
+**Changing a tool.** `docs/tool-contract.md` is what clients build against.
+After changing, adding or removing a tool, follow "Changing the contract" at
+the end of that document (update the text, raise its version, then
+`python scripts/tool_contract_lock.py --write`). The tests fail until you do.
+A new tool also needs its line in `src/plane_pages_mcp/tool_policy.py`.
 
 **Editor harness.** `tests/e2e` writes pages through this server's code and
 opens them in the real Plane web editor with headless Chromium (load, no

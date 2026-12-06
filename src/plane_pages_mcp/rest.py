@@ -181,6 +181,12 @@ class PlaneREST:
             json={"member": member_id, "role": role},
         )
 
+    def create_workspace_invitation(self, slug: str, email: str, role: int) -> dict:
+        """Invite an email address to a workspace (the key's user must be workspace Admin)."""
+        return self._request(
+            "POST", f"workspaces/{slug}/invitations/", json={"email": email, "role": role},
+        )
+
     def resolve_project(self, slug: str, project_ref: str) -> dict:
         for p in self.list_projects(slug):
             if _is_uuid(project_ref) and str(p.get("id")) == project_ref:
@@ -197,6 +203,31 @@ class PlaneREST:
 
     def list_issues(self, slug: str, project_id: str) -> list[dict]:
         return self._paginated(f"workspaces/{slug}/projects/{project_id}/issues/")
+
+    def list_all_issues(
+        self, slug: str, project_id: str, *, max_pages: int = 5
+    ) -> tuple[list[dict], bool]:
+        """Every work item of a project, following Plane's pages.
+
+        Returns (work items, truncated). ``truncated`` is True when Plane
+        still had more after ``max_pages`` requests, so the list is partial.
+        Used where a missing item would be a wrong answer (date filters);
+        ``list_issues`` reads the first page only (up to 1000 by default).
+        """
+        path = f"workspaces/{slug}/projects/{project_id}/issues/"
+        issues: list[dict] = []
+        cursor: str | None = None
+        for _page in range(max_pages):
+            data = self.get(path, params={"cursor": cursor} if cursor else None)
+            if isinstance(data, list):  # an endpoint that does not paginate
+                return data, False
+            issues.extend((data or {}).get("results") or [])
+            if not (data or {}).get("next_page_results"):
+                return issues, False
+            cursor = str(data.get("next_cursor") or "")
+            if not cursor:
+                return issues, True  # more was announced but no way to ask for it
+        return issues, True
 
     def get_issue(self, slug: str, project_id: str, issue_id: str) -> dict:
         return self.get(f"workspaces/{slug}/projects/{project_id}/issues/{issue_id}/")
