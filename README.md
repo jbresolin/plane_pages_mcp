@@ -303,9 +303,9 @@ Each service call writes one log line, never containing the token:
 service call: token=bajabot tool=read_page workspace=baja-sul decision=allowed reason=ok
 ```
 
-Running a second copy beside another Plane instance (for example the Baja
-one, for Bajabot): see
-[deploy/baja-staging/RUNBOOK.md](deploy/baja-staging/RUNBOOK.md).
+Running a second copy inside another Plane stack (the Baja one on TrueNAS,
+for Bajabot): see
+[deploy/baja-truenas/RUNBOOK.md](deploy/baja-truenas/RUNBOOK.md).
 
 ### Security notes
 
