@@ -480,3 +480,42 @@ real one), with and without the grant.
 relations endpoint. This server still writes relations to the database
 (decided when the API had none). Moving them to REST would remove a
 database write and is worth a separate look.
+
+## 2026-12-14: The Baja instance runs Plane 1.5.1, newer than the 1.3.1 this server was checked against
+
+**Fact.** The Baja Plane instance on TrueNAS runs Plane **v1.5.1**, with
+this server (v0.4.0) as a service of the same compose stack
+(`deploy/baja-truenas/`). Everything in this repository that says
+"verified against v1.3.1" was read from, or run against, 1.3.1 only.
+`verify` passed against 1.5.1 on 2026-12-14 (João), including the
+work-item modules grant; that covers the schema facts verify checks, not
+every tool's behaviour.
+
+**Pinned at 1.5.1.** From v1.5.2 Plane's page converter
+(`/live/convert-document/`) requires a secret header that this server does
+not send, so page reads and writes would fail. Supporting it is a code
+change (a new setting and header), to be made before the Baja instance
+moves past 1.5.1.
+
+**What to test after any Plane upgrade**, on the instance, after `verify`
+passes and before Bajabot writes again (each from Bajabot or a Claude
+chat, on a scratch project):
+
+- **a page write:** `create_page`, then `update_page` in append mode, then
+  `read_page`; the text is there, and the page still opens and edits in
+  the web editor (the Yjs history was rebased, not replaced);
+- **a work-item date change:** `update_work_item` setting a
+  `target_date`, then clearing it with `null`; `get_work_item` shows each
+  state, and so does the web app;
+- **module assignment:** `assign_to_module` and `unassign_from_module`;
+  `get_work_item` lists the module and then no longer does (this also
+  proves the `modules`/`module_issues` grant still reads the right
+  tables);
+- **an invitation:** `invite_workspace_member` for a test address; the
+  invitation appears in the workspace's member settings and, after that
+  address signs up, can be accepted.
+
+Also worth a look: `add_comment` (Bajabot's comments are add-only, so
+nothing deletes a test comment; use a scratch work item) and
+`create_project` from a Claude chat (its visibility is written straight to
+the database, which depends on Plane's schema).

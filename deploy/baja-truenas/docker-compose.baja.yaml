@@ -1,0 +1,55 @@
+# Baja additions to Plane's own docker-compose.yaml, as deployed on TrueNAS
+# in /mnt/Local/bajabot/plane (BAJABOT-4). RUNBOOK.md in this folder.
+#
+# Plane's file is replaced on every Plane upgrade, so nothing is edited
+# there. The stack's .env sets
+#     COMPOSE_PROJECT_NAME=bajabot-plane
+#     COMPOSE_FILE=docker-compose.yaml:docker-compose.baja.yaml
+# so plain `docker compose` in that folder always uses this file too.
+#
+# What it adds:
+#   * cloudflared for the tunnel of the Cloudflare account that holds
+#     bajasaebrasil.net. It is NOT on Plane's own network: it sits on the
+#     `tunnel` network, where the only other containers are Plane's proxy
+#     and this MCP server. So the tunnel can route to those two by name
+#     (plane.bajasaebrasil.net -> http://proxy:80,
+#     planemcp.bajasaebrasil.net -> http://pages-mcp-baja:8300) and to
+#     nothing else in the stack (not the database, not object storage, not
+#     the page converter).
+#   * Plane's proxy joins that network too.
+#   * plane_pages_mcp. On Plane's network it reaches plane-db, live,
+#     plane-redis and api by name; on the tunnel network cloudflared reaches
+#     it as pages-mcp-baja:8300. No host port. Settings: pages-mcp.env.
+
+services:
+  cloudflared:
+    # Same version the TrueNAS cloudflared app runs. Bump by hand.
+    image: cloudflare/cloudflared:2026.10.7
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${BAJA_TUNNEL_TOKEN:?set BAJA_TUNNEL_TOKEN in .env}
+    restart: unless-stopped
+    networks:
+      - tunnel
+
+  proxy:
+    networks:
+      - default
+      - tunnel
+
+  pages-mcp-baja:
+    # Pin a version tag. After changing it: docker compose up -d, then verify.
+    image: jbresolin/plane_pages_mcp:v0.4.0
+    restart: unless-stopped
+    env_file: pages-mcp.env
+    networks:
+      - default
+      - tunnel
+    depends_on:
+      - plane-db
+      - plane-redis
+      - live
+
+networks:
+  tunnel:
+    name: bajabot-plane-tunnel
