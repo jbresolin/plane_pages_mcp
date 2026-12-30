@@ -8,7 +8,7 @@ upgrade it. Copy-paste, run by hand as root on TrueNAS.
 - **Plane v1.5.1** (pinned by `APP_RELEASE` in the stack's `.env`), in
   `/mnt/Local/bajabot/plane`, compose project `bajabot-plane`. Public
   address `https://plane.bajasaebrasil.net`.
-- **plane_pages_mcp v0.4.0 as a service of that same stack**, named
+- **plane_pages_mcp v0.4.1 as a service of that same stack**, named
   `pages-mcp-baja`, defined in `docker-compose.baja.yaml` (this folder has
   the deployed file). Plane's own `docker-compose.yaml` is untouched; the
   stack's `.env` sets
@@ -28,7 +28,7 @@ upgrade it. Copy-paste, run by hand as root on TrueNAS.
   only, with the 20 tools listed under "Bajabot's token".
 
 Do not upgrade Plane past **v1.5.1** for now: from v1.5.2 Plane's page
-converter requires a secret header that plane_pages_mcp 0.4.0 does not
+converter requires a secret header that plane_pages_mcp 0.4.1 does not
 send, so every page read and write would fail. See `docs/decisions.md`
 (2026-12-14) for what to test after any Plane upgrade.
 
@@ -45,7 +45,7 @@ give it to Bajabot.
 ```bash
 sudo -i
 cd /mnt/Local/bajabot/plane
-export PAGES_MCP_RELEASE=v0.4.0
+export PAGES_MCP_RELEASE=v0.4.1
 PSQL() { docker exec -i bajabot-plane-plane-db-1 sh -c 'exec psql -h 127.0.0.1 -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' sh "$@"; }
 PSQL -At -c "select slug from workspaces where deleted_at is null"
 ```

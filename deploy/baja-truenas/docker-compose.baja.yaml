@@ -39,7 +39,7 @@ services:
 
   pages-mcp-baja:
     # Pin a version tag. After changing it: docker compose up -d, then verify.
-    image: jbresolin/plane_pages_mcp:v0.4.0
+    image: jbresolin/plane_pages_mcp:v0.4.1
     restart: unless-stopped
     env_file: pages-mcp.env
     networks:

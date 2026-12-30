@@ -48,6 +48,11 @@ class RestConflict(RestError):
     """HTTP 409 — something with that name/identifier already exists."""
 
 
+# Methods that only read: repeating one can never change anything.
+READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Seconds to wait before each repeat of a read whose connection failed.
+NETWORK_RETRY_WAITS = (0.5, 1.5)
+
 PRIORITIES = ("urgent", "high", "medium", "low", "none")
 
 # Appended to 403 errors: workspace-level calls can succeed while every
@@ -84,6 +89,12 @@ class PlaneREST:
             headers={"x-api-key": api_key, "Content-Type": "application/json"},
             timeout=timeout,
             transport=transport,
+            # A new connection for every request. Plane's API closes an idle
+            # connection after a couple of seconds; reusing one at that very
+            # moment fails with "Connection reset by peer". Opening one costs
+            # next to nothing inside the same Docker network, and unlike a
+            # retry it also protects writes.
+            limits=httpx.Limits(max_keepalive_connections=0),
         )
         self._sleep = sleep
         self._rand = rand
@@ -114,10 +125,7 @@ class PlaneREST:
         """Send; on 429, wait and resend while ratelimit.next_wait allows it."""
         retries, waited = 0, 0.0
         while True:
-            try:
-                resp = self._client.request(method, url, **kwargs)
-            except httpx.HTTPError as exc:
-                raise RestError(f"{method} {url} failed: {exc}") from exc
+            resp = self._send_with_network_retry(method, path, url, **kwargs)
             if resp.status_code != 429:
                 return resp
 
@@ -138,6 +146,31 @@ class PlaneREST:
                 "Retry-After" if retry_after is not None else "backoff with jitter",
             )
             self._sleep(wait)
+
+    def _send_with_network_retry(self, method: str, path: str, url: str, **kwargs):
+        """Send; repeat a *read* a couple of times when the connection fails.
+
+        Only methods that change nothing are repeated. When a write's
+        connection drops, nobody knows whether Plane already did it, so the
+        caller gets the error.
+        """
+        attempts = 1 + (len(NETWORK_RETRY_WAITS) if method.upper() in READ_METHODS else 0)
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._client.request(method, url, **kwargs)
+            except httpx.TimeoutException as exc:
+                # Already waited the whole timeout; waiting again helps nobody.
+                raise RestError(f"{method} {url} failed: {exc}") from exc
+            except httpx.HTTPError as exc:
+                if attempt == attempts:
+                    raise RestError(f"{method} {url} failed: {exc}") from exc
+                wait = NETWORK_RETRY_WAITS[attempt - 1]
+                log.warning(
+                    "Plane REST connection failed on %s %s (%s): retry %d/%d in %.1f s",
+                    method, path, type(exc).__name__, attempt, attempts - 1, wait,
+                )
+                self._sleep(wait)
+        raise AssertionError("unreachable: the loop returns or raises")
 
     def get(self, path: str, **kwargs) -> Any:
         return self._request("GET", path, **kwargs)
