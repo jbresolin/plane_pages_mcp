@@ -519,3 +519,19 @@ Also worth a look: `add_comment` (Bajabot's comments are add-only, so
 nothing deletes a test comment; use a scratch work item) and
 `create_project` from a Claude chat (its visibility is written straight to
 the database, which depends on Plane's schema).
+
+## 2026-12-29: Reads survive a dropped connection to Plane
+
+**What happened.** On the Baja instance one `GET .../issues/` failed with
+"Connection reset by peer", seconds after the same call had worked, and the
+whole tool call failed with it. The likely cause, not proven: Plane's API
+closes idle connections after a short while, and this server reused one at
+that moment.
+
+**Decision** (`rest.py`).
+- **No connection is reused**: each request opens its own. Inside one Docker
+  network that costs next to nothing, and it protects writes too.
+- **A read (GET, HEAD, OPTIONS) is repeated up to twice** when the connection
+  fails, after 0.5 s and 1.5 s. A timeout is not repeated.
+- **A write is never repeated** after a network error: Plane may already have
+  done it.

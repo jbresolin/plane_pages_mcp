@@ -259,7 +259,7 @@ client:
 ```bash
 plane-pages-mcp token new bajabot --workspaces baja-sul --tools read-only,add_comment
 # or, without installing anything:
-docker run --rm jbresolin/plane_pages_mcp:v0.4.0 token new bajabot --workspaces baja-sul
+docker run --rm jbresolin/plane_pages_mcp:v0.4.1 token new bajabot --workspaces baja-sul
 ```
 
 It prints the token **once**, and the line to add to this server's
@@ -474,7 +474,7 @@ port):
 
 ```yaml
   pages-mcp:
-    image: jbresolin/plane_pages_mcp:${PAGES_MCP_RELEASE:-v0.4.0}
+    image: jbresolin/plane_pages_mcp:${PAGES_MCP_RELEASE:-v0.4.1}
     deploy: { replicas: 1, restart_policy: { condition: any } }
     ports: ["8300:8300"]
     environment:
